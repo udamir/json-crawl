@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.0
+
+### Highlights
+
+- **Lazy paths.** With `{ lazyPath: true }` each node's `ctx.path` is built only when a hook reads it. On a 5.5 MB OpenAPI document a crawl that reads no path is about 10% faster, and a chain of 5 000 nested objects is walked 5× faster; when 3% of the nodes read their path the speed is about the same as with the default paths, and when every node reads it the default is about 25% faster.
+
+### New
+
+- `lazyPath` option for `syncCrawl`, `crawl`, `syncClone`, `clone` and `transform`: `ctx.path` is built on its first read, and every read on one context returns the same array. Hooks and rule functions read it as usual; to benefit, read it where it is needed rather than destructuring `({ path })` at every node. In this mode `path` is not an own property of the context, so spreading a context leaves it out.
+
+### Performance
+
+- The gain of lazy paths needs a process whose crawls use them: V8 optimizes the crawl loop for the contexts it has seen, and crawling with the default paths in the same process costs the lazy crawls most of their advantage.
+- Crawls with the default paths are as fast as in 1.1.0.
+
+## 1.1.0
+
+### Highlights
+
+- **`ctx.parent`.** Every hook receives the object or array the current node was read from (`undefined` for the root), so code that needs the parent no longer has to pass it down as state: on a 5.5 MB OpenAPI document that is 27% faster than the state-based way 1.0.0 required.
+- **Hooks that return something are cheaper.** On the same document compared with 1.0.0: a hook that returns an exit hook for every node 31% faster, a new state and an exit hook for every container 26%, a new state for every container 15%, `transform` with a synchronous hook 7%, async `crawl` with synchronous hooks 5%, a crawl with an OpenAPI rule tree 6%.
+- **Merged rule sets resolve as fast as one set.** `rules: [a, b]` (or `mergeRules`) where both sets have rule objects under the same path key, such as two `/**` rules, is 4.3× faster than in 1.0.0 and as fast as a single set with the same rules.
+
+### New
+
+- `parent` in the hook context: the object or array the node's value was read from, the replacement when an earlier hook replaced the parent's value, and `undefined` for the root. In `syncClone` and `clone` it is the source container, in `transform` the container being changed.
+
+### Performance
+
+- A crawl whose hook returns nothing is up to 3% slower than in 1.0.0: every context carries the new `parent` field.
+- The rules that nodes receive from merged rule objects may now be the same object for several nodes, as rules under a `/**` rule already were; as before, treat rule objects returned to hooks as read-only.
+
 ## 1.0.0
 
 ### Highlights
