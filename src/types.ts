@@ -21,6 +21,58 @@ export interface CrawlParams<T extends {}, R extends {} = {}> {
   lazyPath?: boolean
 }
 
+/**
+ * Parameters of `crawl` and `syncCrawl`: the common parameters and the options that only a crawl has (all optional).
+ */
+export interface TraverseParams<T extends {}, R extends {} = {}> extends CrawlParams<T, R> {
+  /**
+   * Custom rule resolution (default: path keys). Called for every child of a node that has rules, with the node's rules,
+   * the child's key and its value; the result is the child's `rules`. It replaces the path-key resolution (`/key`,
+   * `/x-*`, `/*`, `/**`), so rules can be any object (a typed rule tree, a state machine): the crawler never reads,
+   * resolves or merges them, it hands them to the resolver and to the hooks. `rules` is passed as given (an array is
+   * not merged).
+   */
+  resolveRules?: RulesResolver<R>
+  /**
+   * `true`: one context object is reused for every node, and `syncCrawl` runs a loop that allocates no context, frame or
+   * path node per node (default `false`). A hook must not keep the context or read it after it returns: an exit hook or
+   * a callback must copy what it needs (`const { value, key } = ctx`) while the hook runs. Values read from the context,
+   * `ctx.path` included, are safe to keep. Implies `lazyPath`; `path`, `parent` and `depth` are accessors on the
+   * context's prototype (spreading a context leaves them out). `crawl` accepts it and gives every node its own lazy
+   * context, which meets the same contract.
+   */
+  reuseContext?: boolean
+  /**
+   * With `circular: true`: called for a node whose children the cycle guard skipped (its value is one of its own
+   * ancestors), after the node's hooks ran and before its exit hooks.
+   */
+  onCycle?: (ctx: CrawlContext<T, R>) => void
+  /** Called instead of visiting a `follow` target whose (target, `memo`) pair was already followed in this crawl. */
+  onFollowSkip?: (follow: CrawlFollow<T, R>) => void
+}
+
+/** Child rule resolution of `resolveRules`: `rules` are the rules of the parent node. */
+export type RulesResolver<R extends {} = {}> = (rules: CrawlRules<R>, key: string | number, value: unknown) => CrawlRules<R> | undefined
+
+/**
+ * A node to visit where it is written instead of where it was reached, returned by a hook as `follow` (for example the
+ * target of a `$ref`): the value `parent[key]`, visited right after the current node and before the current node's
+ * children, with the path `path` (which ends with `key`, or with `key` as a string) and the paths below it for its
+ * descendants; the current node's exit hooks run after it. `state` and
+ * `rules` are those of the target (default: the state the current node's children get, and no rules). With `memo`,
+ * a (target, memo) pair is followed at most once per crawl (memo values are compared with `===`, e.g. a kind or a
+ * scope): a repeat calls `onFollowSkip` instead. Without `memo`, cyclic references end through the hook's own
+ * bookkeeping or through `circular: true`.
+ */
+export interface CrawlFollow<T extends {} = {}, R extends {} = {}> {
+  parent: object
+  key: string | number
+  path: JsonPath
+  state?: T
+  rules?: CrawlRules<R>
+  memo?: unknown
+}
+
 export interface CloneParams<T extends {}, R extends {} = {}> extends CrawlParams<T, R> {
   /**
    * `clone`, `syncClone`: preserve cycles and shared references (default `true`). With `false` the input is treated as
@@ -36,6 +88,8 @@ export interface CrawlContext<T extends {}, R extends {} = {}> {
   state: T                                    // crawl state
   rules?: CrawlRules<R>                       // current node rules
   readonly parent?: unknown                   // object or array the node was read from (undefined for the root)
+  /** Path length (0 for the root), without building the path. With `lazyPath` and `reuseContext` only. */
+  readonly depth?: number
 }
 
 export type ExitHook = () => void
@@ -47,6 +101,13 @@ export interface CrawlHookResponse<T extends {}, R extends {}> {
   exitHook?: ExitHook                     // on exit hook for current node
   terminate?: boolean                     // crawl should be terminated
   done?: boolean                          // crawl of current node should be terminated
+  /**
+   * The children of the current node to visit, in this order, instead of all its own enumerable keys (objects) or all
+   * its indexes (arrays). Each child's value is read as `value[key]` when it is visited.
+   */
+  keys?: readonly (string | number)[]
+  /** `crawl`, `syncCrawl`: visit this node next, at its written path (see `CrawlFollow`). */
+  follow?: CrawlFollow<T, R>
 }
 
 export type CloneState<T extends {} = {}> = {

@@ -7,13 +7,22 @@ import { isArray, isObject } from "./utils.ts"
 // internal state of the transform: `pending` collects the indexes removed from the array `node`, compacted on exit
 type TransformState<T extends {}> = CloneState<T> & { pending?: number[] }
 
+const isAscending = (indexes: number[]): boolean => {
+  for (let i = 1; i < indexes.length; i++) {
+    if (indexes[i] <= indexes[i - 1]) { return false }
+  }
+  return true
+}
+
 // Exit hook of an array node: splices out the elements removed while the array was crawled. Built here rather than
 // inline, so that the transform hook itself captures nothing and allocates no context per call.
 const compactArray = (array: unknown[], childState: { pending?: number[] }) => (): void => {
   const pending = childState.pending
   if (pending) {
-    // indexes were recorded in ascending order; splicing from the end keeps the remaining indexes valid
-    for (let i = pending.length - 1; i >= 0; i--) { array.splice(pending[i], 1) }
+    // indexes are recorded in visiting order: ascending, unless a hook chose the elements with `keys`
+    const indexes = isAscending(pending) ? pending : [...new Set(pending)].sort((x, y) => x - y)
+    // splicing from the end keeps the remaining indexes valid
+    for (let i = indexes.length - 1; i >= 0; i--) { array.splice(indexes[i], 1) }
   }
 }
 

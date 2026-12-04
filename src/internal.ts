@@ -1,6 +1,7 @@
 // Helpers shared by the modules of the library; not part of the public API (index.ts does not export this module).
 
 import type {
+  CrawlFollow,
   CrawlChildType,
   CrawlContext,
   CrawlHook,
@@ -10,6 +11,7 @@ import type {
   CrawlRulesKey,
   ExitHook,
   JsonPath,
+  RulesResolver,
   SyncCrawlHook,
 } from "./types.ts"
 import { isArray, isObject } from "./utils.ts"
@@ -91,8 +93,10 @@ export const materializePath = (node: PathNode): JsonPath => {
 }
 
 // Drops the cached path of a deep node; eagerly built paths are kept, the children of the node copy them.
+// The node of a follow frame has no parent: its path is given and never rebuilt, so it is kept (checked for deep nodes
+// only, so shallow crawls pay nothing).
 export const releasePath = (node: PathNode): void => {
-  if (node.depth > EAGER_PATH_DEPTH) { node.path = undefined }
+  if (node.depth > EAGER_PATH_DEPTH && node.parent !== undefined) { node.path = undefined }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -269,6 +273,10 @@ export const resolveRules = <R extends {} = {}>(
   value: unknown,
   compiled: CompiledRules | undefined
 ): CrawlRules<R> | undefined => {
+  // frames of a `resolveRules` crawl and follow frames mark their rules in `compiled` (see CUSTOM_RULES): checked here,
+  // in a function that is never inlined, so that childRules keeps its size in the crawl loop's inlining budget
+  if (compiled === CUSTOM_RULES) { return (localRule as unknown as RulesResolver<R>)(rules, key, value) }
+  if (compiled === FOLLOW_RULES) { return localRule as CrawlRules<R> }
   let ctx: CrawlRulesContext | undefined
   // false once a part of the result comes from a function rule or from a merge, which cannot be shared between nodes
   let stable = true
@@ -358,7 +366,18 @@ export interface EngineParams<T extends {}, R extends {}> {
   rules: CrawlRules<R> | undefined
   circular: boolean | undefined
   lazy: boolean // `lazyPath: true`: `path` is built on its first read
+  // options of crawl and syncCrawl (see TraverseParams); clone and transform pass none of them
+  resolve?: RulesResolver<R> | undefined
+  onCycle?: ((ctx: CrawlContext<T, R>) => void) | undefined
+  onFollowSkip?: ((follow: CrawlFollow<T, R>) => void) | undefined
 }
+
+// Markers in `Frame.compiled` that change how childRules resolves the rules of a child, so that the frame keeps its
+// shape and nextChild its size: CUSTOM_RULES calls the `resolveRules` resolver kept in `localRule`; FOLLOW_RULES gives
+// the only child of a follow frame the rules kept in `localRule` (the follow's own rules).
+const CUSTOM_RULES: CompiledRules = { prefixes: [], exact: false }
+const FOLLOW_RULES: CompiledRules = { prefixes: [], exact: false }
+const NO_RULES: object = {}
 
 // Internal final step of a node (the write of clone and transform), called after the user hooks with the node's
 // original value. It returns the state for the node's children, POST_DONE to skip the children, or undefined to keep
@@ -389,7 +408,7 @@ export type PostStep<T extends {}, R extends {}> = (context: CrawlContext<T, R>,
 interface Frame<T extends {}, R extends {}> {
   data: Record<string | number, any>  // container value being iterated
   node: PathNode                      // path of the container (parent-linked, materialized on demand)
-  keys: string[] | undefined          // own enumerable keys for objects; undefined for arrays, which are iterated by index
+  keys: readonly (string | number)[] | undefined // own enumerable keys for objects (or the keys a hook returned); undefined for arrays, which are iterated by index
   length: number                      // number of keys, or the array length captured when the container was entered
   index: number                       // position of the next child
   state: T                            // state the children are crawled with
@@ -418,6 +437,80 @@ interface Cursor<T extends {}, R extends {}> {
   path: JsonPath | undefined
   lazy: boolean
   eagerDepth: number // depth up to which children get an eager path: EAGER_PATH_DEPTH, or -1 with lazy paths
+  resolve: RulesResolver<R> | undefined // `resolveRules`
+  follows: Follows<T, R> | undefined // created on the first `follow`
+}
+
+// Per-crawl state of `follow`: the memo of (target, memo key) pairs and the skip callback.
+interface Follows<T extends {}, R extends {}> {
+  readonly memo: WeakMap<object, unknown>  // target -> its first memo key, or a Set of keys from the second one on
+  readonly onSkip: ((follow: CrawlFollow<T, R>) => void) | undefined
+}
+
+export const MEMO_KEYS: unique symbol = Symbol("memo keys")
+export interface MemoKeys { readonly [MEMO_KEYS]: true, readonly keys: Set<unknown> }
+
+// A follow's target is `parent[key]` at `[...path.slice(0, -1), key]`; the last path segment may be the key as a string
+// (a JSON pointer segment for an array index).
+export const checkFollow = (parent: unknown, key: string | number, path: JsonPath): void => {
+  if (!isObject(parent) || !isArray(path) || path.length === 0 || String(path[path.length - 1]) !== String(key)) {
+    throw new TypeError("follow needs a parent object and a path that ends with its key")
+  }
+}
+
+// true when (target, key) was followed before in this crawl; records it otherwise
+export const followedBefore = (memo: WeakMap<object, unknown>, target: object, key: unknown): boolean => {
+  if (!memo.has(target)) {
+    memo.set(target, key)
+    return false
+  }
+  const seen = memo.get(target)
+  if (typeof seen === "object" && seen !== null && (seen as MemoKeys)[MEMO_KEYS] === true) {
+    const keys = (seen as MemoKeys).keys
+    if (keys.has(key)) { return true }
+    keys.add(key)
+    return false
+  }
+  if (seen === key) { return true }
+  memo.set(target, { [MEMO_KEYS]: true, keys: new Set([seen, key]) } satisfies MemoKeys)
+  return false
+}
+
+// Pushes a frame whose only child is the follow target, `parent[key]` at its written path, with the follow's state and
+// rules. The frame's path node has no parent: its path is the target's path without the last key. Called only for
+// nodes whose hook returned `follow`, so it is kept out of the crawl loop. clone and transform (`post`) write every node
+// into the copy or the document at its key, which a node visited at another path would corrupt, so they reject it.
+// `exitHooks` are those of the current node when it was not descended: they run once the target is done (when the
+// node is descended, its own frame runs them after its children, which come after the target).
+const pushFollow = <T extends {}, R extends {}>(
+  frames: Frame<T, R>[],
+  cursor: Cursor<T, R>,
+  follow: CrawlFollow<T, R>,
+  state: T,
+  params: EngineParams<T, R>,
+  post: PostStep<T, R> | undefined,
+  exitHooks: ExitHooks
+): void => {
+  if (post !== undefined) { throw new TypeError("follow is supported by crawl and syncCrawl only") }
+  const { parent, key, path } = follow
+  checkFollow(parent, key, path)
+  if (follow.memo !== undefined) {
+    const follows = cursor.follows ??= { memo: new WeakMap(), onSkip: params.onFollowSkip }
+    const target = (parent as Record<string | number, unknown>)[key]
+    if (isObject(target) && followedBefore(follows.memo, target, follow.memo)) {
+      follows.onSkip?.(follow)
+      if (exitHooks !== undefined) { runExitHooks(exitHooks) }
+      return
+    }
+  }
+  const node: PathNode = { parent: undefined, key: "", depth: path.length - 1, path: path.slice(0, -1) }
+  const rules = follow.rules
+  frames.push({
+    data: parent as Record<string | number, unknown>, node, keys: [key], length: 1, index: 0,
+    state: "state" in follow ? follow.state! : state,
+    rules: rules === undefined ? undefined : NO_RULES as CrawlRules<R>,
+    globalRule: undefined, localRule: rules, compiled: rules === undefined ? undefined : FOLLOW_RULES, exitHooks,
+  })
 }
 
 // The context of a node. A node with a cached path (always the case up to EAGER_PATH_DEPTH) gets a plain object.
@@ -511,6 +604,10 @@ export class LazyContext<T extends {}, R extends {}> {
     this.rules = rules
     this.parent = parent
     this.#parentNode = parentNode
+  }
+
+  get depth(): number {
+    return this.#parentNode === undefined ? 0 : this.#parentNode.depth + 1
   }
 
   get path(): JsonPath {
@@ -638,6 +735,37 @@ const openFrame = <T extends {}, R extends {}>(
   }
 }
 
+// openFrame with the keys a hook returned, or with a `resolveRules` resolver. The crawl loop calls it instead of
+// openFrame, which keeps the size it has without them: openFrame is inlined into the loop, and checking these options in it pushed it
+// out of TurboFan's inlining budget (a crawl whose hook returns a state and an exit hook per container: +14%).
+const openCustomFrame = <T extends {}, R extends {}>(
+  frames: Frame<T, R>[],
+  data: Record<string | number, any>,
+  key: string | number | undefined,
+  rules: CrawlRules<R> | undefined,
+  cursor: Cursor<T, R>,
+  exitHooks: ExitHooks,
+  state: T,
+  childKeys: readonly (string | number)[] | undefined
+): Frame<T, R> => {
+  const node = cursor.node ?? childPathNode(frames[frames.length - 1].node, key!, cursor.path)
+  const keys = childKeys ?? (isArray(data) ? undefined : Object.keys(data))
+  const length = keys ? keys.length : data.length
+  if (cursor.resolve !== undefined) {
+    return {
+      data, node, keys, length, index: 0, state, rules, globalRule: undefined,
+      localRule: rules === undefined ? undefined : cursor.resolve as unknown as CrawlChildType<R>,
+      compiled: rules === undefined ? undefined : CUSTOM_RULES, exitHooks,
+    }
+  }
+  return {
+    data, node, keys, length, index: 0, state, rules,
+    globalRule: rules === undefined ? undefined : rules["/**"] as CrawlChildType<R> | undefined,
+    localRule: rules === undefined ? undefined : rules["/*"] as CrawlChildType<R> | undefined,
+    compiled: rules && length && !isArray(data) ? compileRules(rules) : undefined, exitHooks,
+  }
+}
+
 // Pops exhausted frames (running their exit hooks) and moves the cursor to the next node to visit; its context is
 // `undefined` when the crawl is done. `open` holds the containers of the open frames when cycles are guarded.
 const advance = <T extends {}, R extends {}>(frames: Frame<T, R>[], cursor: Cursor<T, R>, open: Set<object> | undefined): void => {
@@ -646,10 +774,16 @@ const advance = <T extends {}, R extends {}>(frames: Frame<T, R>[], cursor: Curs
     if (frame.index < frame.length && nextChild(frame, cursor)) { return }
     if (frame.exitHooks !== undefined) { runExitHooks(frame.exitHooks) }
     releasePath(frame.node)
-    if (open) { open.delete(frame.data) }
+    if (open) { closeOpen(open, frames, frame) }
     frames.pop()
   }
   cursor.context = undefined
+}
+
+// Removes a closed container from the open ones. A follow frame (a path node without a parent, above the root frame) did
+// not add its parent object, which may be the container of an open frame below it, so it removes nothing.
+const closeOpen = <T extends {}, R extends {}>(open: Set<object>, frames: Frame<T, R>[], frame: Frame<T, R>): void => {
+  if (frame.node.parent !== undefined || frames.length === 1) { open.delete(frame.data) }
 }
 
 // With `circular: true` a container that is one of its own ancestors is visited but not descended, as if a hook had
@@ -659,6 +793,15 @@ const isOpenCycle = (open: Set<object> | undefined, value: object): boolean => {
   if (open.has(value)) { return true }
   open.add(value)
   return false
+}
+
+// A node whose value is one of its own ancestors (`circular: true`) is not descended; `onCycle` is told about it. Called
+// from the descend condition only when the cycle guard hits, so that leaves and crawls without `circular` pay nothing
+// (an `onCycle` check in the loop made crawls 5-11% slower). Always true: the node is cut. `last` is the last hook's
+// response when it was not applied to the context (see runSyncCrawl): onCycle sees the node as the hooks left it.
+const cycleCut = <T extends {}, R extends {}>(params: EngineParams<T, R>, context: CrawlContext<T, R>, cursor: Cursor<T, R>, last: CrawlHookResponse<T, R> | undefined): boolean => {
+  if (params.onCycle !== undefined) { params.onCycle(last === undefined ? context : applyResponse(context, cursor, last)) }
+  return true
 }
 
 // The async crawl. It runs the same loop as the synchronous crawl and leaves it only when a hook returns a thenable: the
@@ -672,9 +815,12 @@ interface AsyncCrawl<T extends {}, R extends {}> {
   readonly cursor: Cursor<T, R>
   readonly open: Set<object> | undefined
   readonly sink: PostSink
+  readonly params: EngineParams<T, R>
   context: CrawlContext<T, R> | undefined  // the suspended node: its context, its exit hooks so far, the hook awaited
   exitHooks: ExitHooks
   index: number
+  keys: readonly (string | number)[] | undefined // and the `keys` and `follow` of its responses so far
+  follow: CrawlFollow<T, R> | undefined
 }
 
 type Pending<T extends {}, R extends {}> = PromiseLike<CrawlHookResponse<T, R> | void>
@@ -690,12 +836,19 @@ export const runCrawl = <T extends {}, R extends {} = {}>(
     hooks,
     post,
     frames: [],
-    cursor: { context: rootContext(data, root, params), node: root, path: undefined, lazy: params.lazy, eagerDepth: params.lazy ? -1 : EAGER_PATH_DEPTH },
+    // the cursor literal stays in the crawl function (as in runSyncCrawl)
+    cursor: {
+      context: rootContext(data, root, params), node: root, path: undefined, lazy: params.lazy,
+      eagerDepth: params.lazy ? -1 : EAGER_PATH_DEPTH, resolve: params.resolve, follows: undefined,
+    },
     open: params.circular ? new Set<object>() : undefined,
     sink: { exitHook: undefined },
+    params,
     context: undefined,
     exitHooks: undefined,
     index: 0,
+    keys: undefined,
+    follow: undefined,
   }
   const pending = driveCrawl(crawl)
   return pending === undefined ? undefined : resumeCrawl(crawl, pending)
@@ -707,13 +860,15 @@ const resumeCrawl = async <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>, 
 
 // The crawl loop of runSyncCrawl, except that a thenable suspends it (see AsyncCrawl); keep the two in step.
 const driveCrawl = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>): Pending<T, R> | undefined => {
-  const { hooks, post, frames, cursor, open, sink } = crawl
+  const { hooks, post, frames, cursor, open, sink, params } = crawl
 
   while (cursor.context) {
     let context: CrawlContext<T, R> = cursor.context
     let exitHooks: ExitHooks
     let descend = true
     let last: CrawlHookResponse<T, R> | undefined
+    let childKeys: readonly (string | number)[] | undefined
+    let follow: CrawlFollow<T, R> | undefined
 
     for (let i = 0; i < hooks.length; i++) {
       const response = hooks[i](context)
@@ -722,6 +877,8 @@ const driveCrawl = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>): Pendin
         crawl.context = context
         crawl.exitHooks = exitHooks
         crawl.index = i
+        crawl.keys = childKeys
+        crawl.follow = follow
         return response
       }
       if (response.terminate) {
@@ -729,6 +886,8 @@ const driveCrawl = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>): Pendin
         return
       }
       if (response.exitHook) { exitHooks = addExitHook(exitHooks, response.exitHook) }
+      if (response.keys !== undefined) { childKeys = response.keys }
+      if (response.follow !== undefined) { follow = response.follow }
       if ("value" in response || "state" in response || "rules" in response) {
         if (i + 1 < hooks.length || post !== undefined) { context = applyResponse(context, cursor, response) } else { last = response }
       }
@@ -759,15 +918,20 @@ const driveCrawl = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>): Pendin
       }
     }
 
-    if (descend && isObject(value) && !isOpenCycle(open, value)) {
+    if (descend && isObject(value) && !(isOpenCycle(open, value) && cycleCut(params, context, cursor, last))) {
       if (cursor.lazy) { cursor.path = LazyContext.builtPath(context) }
-      const frame = openFrame(frames, value, context.key, rules, cursor, exitHooks, childState)
+      const frame = childKeys === undefined && cursor.resolve === undefined
+        ? openFrame(frames, value, context.key, rules, cursor, exitHooks, childState)
+        : openCustomFrame(frames, value, context.key, rules, cursor, exitHooks, childState, childKeys)
       if (frames.length) { releasePath(frames[frames.length - 1].node) }
       frames.push(frame)
+      exitHooks = undefined // the frame runs them
     } else {
       if (cursor.node) { releasePath(cursor.node) }
-      if (exitHooks !== undefined) { runExitHooks(exitHooks) }
+      // a node's exit hooks run after its follow target
+      if (exitHooks !== undefined && follow === undefined) { runExitHooks(exitHooks) }
     }
+    if (follow !== undefined) { pushFollow(frames, cursor, follow, childState, params, post, exitHooks) }
 
     advance(frames, cursor, open)
   }
@@ -776,9 +940,11 @@ const driveCrawl = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>): Pendin
 // Completes the suspended node with the awaited response and the hooks after it (any of which may suspend again), then
 // re-enters the crawl loop. Runs once per awaited thenable, so it is kept out of the hot loop.
 const finishNode = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>, resolved: CrawlHookResponse<T, R> | void): Pending<T, R> | undefined => {
-  const { hooks, post, frames, cursor, open, sink } = crawl
+  const { hooks, post, frames, cursor, open, sink, params } = crawl
   let context = crawl.context!
   let exitHooks = crawl.exitHooks
+  let childKeys = crawl.keys
+  let follow = crawl.follow
   let descend = true
   let last: CrawlHookResponse<T, R> | undefined
   let response: ReturnType<CrawlHook<T, R>> = resolved
@@ -791,6 +957,8 @@ const finishNode = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>, resolve
         return
       }
       if (r.exitHook) { exitHooks = addExitHook(exitHooks, r.exitHook) }
+      if (r.keys !== undefined) { childKeys = r.keys }
+      if (r.follow !== undefined) { follow = r.follow }
       if ("value" in r || "state" in r || "rules" in r) {
         if (i + 1 < hooks.length || post !== undefined) { context = applyResponse(context, cursor, r) } else { last = r }
       }
@@ -805,11 +973,15 @@ const finishNode = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>, resolve
       crawl.context = context
       crawl.exitHooks = exitHooks
       crawl.index = i
+      crawl.keys = childKeys
+      crawl.follow = follow
       return response
     }
   }
   crawl.context = undefined
   crawl.exitHooks = undefined
+  crawl.keys = undefined
+  crawl.follow = undefined
 
   let value = context.value
   let childState = context.state
@@ -831,15 +1003,19 @@ const finishNode = <T extends {}, R extends {}>(crawl: AsyncCrawl<T, R>, resolve
       sink.exitHook = undefined
     }
   }
-  if (descend && isObject(value) && !isOpenCycle(open, value)) {
+  if (descend && isObject(value) && !(isOpenCycle(open, value) && cycleCut(params, context, cursor, last))) {
     if (cursor.lazy) { cursor.path = LazyContext.builtPath(context) }
-    const frame = openFrame(frames, value, context.key, rules, cursor, exitHooks, childState)
+    const frame = childKeys === undefined && cursor.resolve === undefined
+        ? openFrame(frames, value, context.key, rules, cursor, exitHooks, childState)
+        : openCustomFrame(frames, value, context.key, rules, cursor, exitHooks, childState, childKeys)
     if (frames.length) { releasePath(frames[frames.length - 1].node) }
     frames.push(frame)
+    exitHooks = undefined
   } else {
     if (cursor.node) { releasePath(cursor.node) }
-    if (exitHooks !== undefined) { runExitHooks(exitHooks) }
+    if (exitHooks !== undefined && follow === undefined) { runExitHooks(exitHooks) }
   }
+  if (follow !== undefined) { pushFollow(frames, cursor, follow, childState, params, post, exitHooks) }
   advance(frames, cursor, open)
 
   return driveCrawl(crawl)
@@ -853,7 +1029,12 @@ export const runSyncCrawl = <T extends {}, R extends {} = {}>(
 ): void => {
   const frames: Frame<T, R>[] = []
   const root = rootPathNode()
-  const cursor: Cursor<T, R> = { context: rootContext(data, root, params), node: root, path: undefined, lazy: params.lazy, eagerDepth: params.lazy ? -1 : EAGER_PATH_DEPTH }
+  // the cursor literal is written here, not in a helper: built by a helper function, it made the default crawl 9-15%
+  // slower (it is mutated at every node, and TurboFan keeps it out of memory only when it sees its allocation)
+  const cursor: Cursor<T, R> = {
+    context: rootContext(data, root, params), node: root, path: undefined, lazy: params.lazy,
+    eagerDepth: params.lazy ? -1 : EAGER_PATH_DEPTH, resolve: params.resolve, follows: undefined,
+  }
   const open = params.circular ? new Set<object>() : undefined
   const sink: PostSink = { exitHook: undefined }
 
@@ -862,6 +1043,8 @@ export const runSyncCrawl = <T extends {}, R extends {} = {}>(
     let exitHooks: ExitHooks
     let descend = true
     let last: CrawlHookResponse<T, R> | undefined
+    let childKeys: readonly (string | number)[] | undefined
+    let follow: CrawlFollow<T, R> | undefined
 
     for (let i = 0; i < hooks.length; i++) {
       const response = hooks[i](context)
@@ -871,6 +1054,8 @@ export const runSyncCrawl = <T extends {}, R extends {} = {}>(
       }
       if (response.terminate) { return }
       if (response.exitHook) { exitHooks = addExitHook(exitHooks, response.exitHook) }
+      if (response.keys !== undefined) { childKeys = response.keys }
+      if (response.follow !== undefined) { follow = response.follow }
       if ("value" in response || "state" in response || "rules" in response) {
         // a new context is built only for a later hook or the internal step to read; after the last hook the engine
         // needs just its value, state and rules (deep nodes: one DeepContext less per responding node, -30%)
@@ -905,16 +1090,21 @@ export const runSyncCrawl = <T extends {}, R extends {} = {}>(
       }
     }
 
-    if (descend && isObject(value) && !isOpenCycle(open, value)) {
+    if (descend && isObject(value) && !(isOpenCycle(open, value) && cycleCut(params, context, cursor, last))) {
       // only the innermost open container keeps its cached path (see the paths section of internal.ts)
       if (cursor.lazy) { cursor.path = LazyContext.builtPath(context) }
-      const frame = openFrame(frames, value, context.key, rules, cursor, exitHooks, childState)
+      const frame = childKeys === undefined && cursor.resolve === undefined
+        ? openFrame(frames, value, context.key, rules, cursor, exitHooks, childState)
+        : openCustomFrame(frames, value, context.key, rules, cursor, exitHooks, childState, childKeys)
       if (frames.length) { releasePath(frames[frames.length - 1].node) }
       frames.push(frame)
+      exitHooks = undefined // the frame runs them
     } else {
       if (cursor.node) { releasePath(cursor.node) }
-      if (exitHooks !== undefined) { runExitHooks(exitHooks) }
+      // a node's exit hooks run after its follow target
+      if (exitHooks !== undefined && follow === undefined) { runExitHooks(exitHooks) }
     }
+    if (follow !== undefined) { pushFollow(frames, cursor, follow, childState, params, post, exitHooks) }
 
     advance(frames, cursor, open)
   }
