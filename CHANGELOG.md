@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.0
+
+### Highlights
+
+- **Follow references where they are written.** A hook can return `follow: { parent, key, path }` to visit the target of a `$ref` (or any other node) right after the current node, at its written path, with its own state and rules. With `memo`, each target is followed once per crawl for each memo value, so cyclic references end; `onFollowSkip` reports the repeats. On a 5.5 MB OpenAPI document, following each of its 2 400 `$ref` targets once takes about 20% longer than a nested `syncCrawl` per target from the hook (which gives paths relative to the target), and 31% less time with `reuseContext`.
+- **Reused contexts.** With `{ reuseContext: true }`, `syncCrawl` hands every node the same context object and allocates nothing per visited node. On the same document a crawl whose hook reads the value and the key takes 39% less time than with the default contexts, and 47% less when the hook returns a new state for every container. Hooks must not keep the context; see "Reused contexts" in the README.
+- **Custom rule resolution.** `resolveRules: (rules, key, value) => childRules` replaces the path keys, so rules can be any object, such as a typed rule tree, and nothing is merged. On the same document a typed OpenAPI rule tree resolved this way takes 16% less time than the same tree as path-key rules in 1.2.0, and 52% less with `reuseContext`.
+- **Choose the children of a node** with `keys`, and get notified of cycles with `onCycle`.
+
+### New
+
+- `follow` in a hook response (`syncCrawl` and `crawl`): `{ parent, key, path, state?, rules?, memo? }`, the node `parent[key]` to visit next at `path`, which ends with `key`. The current node's exit hooks run after the target's subtree; with `done: true` the target replaces the node's children. A follow without a parent object, or whose path does not end with its key, throws a `TypeError`; `syncClone`, `clone` and `transform` throw a `TypeError` for any `follow`.
+- `onFollowSkip(follow)` parameter of `syncCrawl` and `crawl`: called instead of visiting a target whose (target, `memo`) pair was already followed in this crawl.
+- `keys` in a hook response: the children of the current node to visit, in this order, instead of all of them (`{ keys: ["components", "paths"] }`). A listed key the node does not have is visited with the value `undefined`. `syncClone` and `clone` copy only the listed children, `transform` visits and changes only them.
+- `resolveRules` parameter of `syncCrawl` and `crawl`: called for every child of a node that has rules, with the node's rules, the child's key and its value, and returns the child's rules. Path keys are not interpreted and an array of rule sets is passed as given.
+- `reuseContext` parameter of `syncCrawl` and `crawl`: one context object for every node; paths are lazy as with `lazyPath`, and `path`, `parent` and `depth` are not own properties of the context (spreading it leaves them out). A hook or an exit hook must copy what it needs from the context while the hook runs; values read from it, `ctx.path` included, are safe to keep. `crawl` accepts the option and gives every node its own context.
+- `onCycle(ctx)` parameter of `syncCrawl` and `crawl`: with `{ circular: true }`, called for every node whose children the cycle guard skipped, after the node's hooks and before its exit hooks.
+- `ctx.depth`: the path length of the node (0 for the root), without building the path, with `lazyPath` and `reuseContext`.
+- Types: `TraverseParams` (the parameters of `syncCrawl` and `crawl`, a superset of `CrawlParams`), `CrawlFollow` and `RulesResolver`.
+
+### Compatibility
+
+- Every addition is opt-in: crawls, clones and transforms that use none of them behave as in 1.2.0. On the 5.5 MB OpenAPI document they are as fast as in 1.2.0 (from 1% faster to 5% slower across json-crawl's benchmark cases, within run-to-run noise); the largest consistent difference is about 3% on a flat array of 100 000 numbers.
+- A hook that returns an object with a `keys` or `follow` property (for example its own state object returned as the response) now has it read as the new fields; rename such properties.
+
 ## 1.2.0
 
 ### Highlights
