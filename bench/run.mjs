@@ -241,6 +241,110 @@ for (const p of lazyCases) {
   }
 }
 
+// crawl options (json-crawl only, this build and the last release): reused contexts, `$ref` following and custom rule
+// resolution, each against the way the last release does the same work
+const REUSE = `${CURRENT} reuseContext`
+const reuseModes = [[CURRENT, {}, undefined], [LAZY, { lazyPath: true }, "lazyPath: true"], [REUSE, { reuseContext: true }, "reuseContext: true"]]
+const reuseCases = [
+  {
+    case: "reuseContext: traversal",
+    fixtures: ALL,
+    run: (doc, params) => { let n = 0; lib.current.syncCrawl(doc, ({ value, key }) => { if (key !== -1 || value !== undefined) { n++ } }, params); return n },
+  },
+  {
+    case: "reuseContext: state per container",
+    fixtures: ["deep-5k", "openapi"],
+    run: (doc, params) => { let n = 0; lib.current.syncCrawl(doc, (ctx) => { n++; return stateOf(ctx) }, { ...params, state: { parent: undefined, depth: 0 } }); return n },
+  },
+]
+for (const p of reuseCases) {
+  for (const fixture of p.fixtures) {
+    for (const [library, params, note] of reuseModes) {
+      cases.push({
+        case: p.case, fixture, library, cycles: false, note,
+        make: () => ({
+          check: () => assert(p.run(fixtures[fixture], params) === summary[fixture].nodes, `${p.case}: not every node was counted`),
+          fn: () => p.run(fixtures[fixture], params),
+        }),
+      })
+    }
+  }
+}
+
+// every local $ref of the OpenAPI fixture is followed once per target, and the targets are crawled where they are
+// written; the hook counts the nodes. The last release crawls each target with a nested syncCrawl from the hook.
+const refTarget = (doc, ref) => {
+  const path = ref.slice(2).split("/")
+  let parent = doc
+  for (let i = 0; i < path.length - 1; i++) { parent = parent[path[i]] }
+  return { parent, key: path[path.length - 1], path }
+}
+const followNested = (l, doc) => {
+  let n = 0
+  const seen = new Set()
+  const hook = ({ value }) => {
+    n++
+    if (isRefNode(value)) {
+      const { parent, key } = refTarget(doc, value.$ref)
+      if (!seen.has(parent[key])) { seen.add(parent[key]); l.syncCrawl(parent[key], hook) }
+    }
+  }
+  l.syncCrawl(doc, hook)
+  return n
+}
+const followRefs = (doc, params) => {
+  let n = 0
+  lib.current.syncCrawl(doc, ({ value }) => {
+    n++
+    if (isRefNode(value)) { return { follow: { ...refTarget(doc, value.$ref), memo: true } } }
+  }, params)
+  return n
+}
+const followedNodes = () => followNested(lib.current, fixtures.openapi)
+cases.push(
+  { case: "follow $refs", fixture: "openapi", library: RELEASE, cycles: false, note: "a nested syncCrawl per $ref target, from the hook (paths relative to the target)", make: () => ({ check: () => assert(followNested(lib.release, fixtures.openapi) === followedNodes(), "node counts differ"), fn: () => followNested(lib.release, fixtures.openapi) }) },
+  { case: "follow $refs", fixture: "openapi", library: CURRENT, cycles: false, note: "follow with a memo", make: () => ({ check: () => assert(followRefs(fixtures.openapi, {}) === followedNodes(), "node counts differ"), fn: () => followRefs(fixtures.openapi, {}) }) },
+  { case: "follow $refs", fixture: "openapi", library: REUSE, cycles: false, note: "follow with a memo, reuseContext: true", make: () => ({ check: () => assert(followRefs(fixtures.openapi, { reuseContext: true }) === followedNodes(), "node counts differ"), fn: () => followRefs(fixtures.openapi, { reuseContext: true }) }) },
+)
+
+// a typed rule tree (an exact child wins over `any`, nothing is merged) resolved by `resolveRules`, against the same
+// tree written as path-key rules; the hook counts the schema nodes
+const typedSchema = { kind: "schema", any: { kind: "keyword" }, children: new Map() }
+typedSchema.children.set("properties", { children: new Map(), any: typedSchema }).set("items", typedSchema)
+const typedOperation = {
+  kind: "operation",
+  any: { kind: "operation-field" },
+  children: new Map([
+    ["parameters", { any: { kind: "parameter", children: new Map([["schema", typedSchema]]) } }],
+    ["requestBody", { children: new Map([["content", { any: { children: new Map([["schema", typedSchema]]) } }]]) }],
+    ["responses", { any: { kind: "response", children: new Map([["content", { any: { children: new Map([["schema", typedSchema]]) } }]]) } }],
+  ]),
+}
+const typedRules = {
+  children: new Map([
+    ["paths", { any: { any: typedOperation } }],
+    ["components", { children: new Map([["schemas", { any: typedSchema }]]) }],
+  ]),
+}
+const resolveTyped = (rule, key) => (typeof key === "string" && rule.children?.get(key)) || rule.any
+const schemaCount = (crawl, params) => {
+  let n = 0
+  crawl(fixtures.openapi, ({ rules }) => { if (rules?.kind === "schema") { n++ } }, params)
+  return n
+}
+const pathKeyParams = { rules: { "/paths": openApiRules["/paths"], "/components": openApiRules["/components"] } }
+const typedParams = { rules: typedRules, resolveRules: resolveTyped }
+const schemas = () => schemaCount(lib.current.syncCrawl, pathKeyParams)
+cases.push(
+  { case: "typed rule tree", fixture: "openapi", library: RELEASE, cycles: false, note: "the tree as path-key rules", make: () => ({ check: () => assert(schemaCount(lib.release.syncCrawl, pathKeyParams) === schemas() && schemas() > 0, "schema counts differ"), fn: () => schemaCount(lib.release.syncCrawl, pathKeyParams) }) },
+  { case: "typed rule tree", fixture: "openapi", library: CURRENT, cycles: false, note: "the tree as path-key rules", make: () => ({ check: () => assert(schemas() > 0, "no schema matched"), fn: () => schemaCount(lib.current.syncCrawl, pathKeyParams) }) },
+  { case: "typed rule tree", fixture: "openapi", library: `${CURRENT} resolveRules`, cycles: false, note: "resolveRules over a typed tree", make: () => ({ check: () => assert(schemaCount(lib.current.syncCrawl, typedParams) === schemas(), "schema counts differ"), fn: () => schemaCount(lib.current.syncCrawl, typedParams) }) },
+  { case: "typed rule tree", fixture: "openapi", library: `${REUSE} resolveRules`, cycles: false, note: "resolveRules over a typed tree, reuseContext: true", make: () => ({ check: () => assert(schemaCount(lib.current.syncCrawl, { ...typedParams, reuseContext: true }) === schemas(), "schema counts differ"), fn: () => schemaCount(lib.current.syncCrawl, { ...typedParams, reuseContext: true }) }) },
+  // prune: the members the tree has no rule for (info, tags, keywords of operations, ...) are not visited at all
+  { case: "typed rule tree", fixture: "openapi", library: `${CURRENT} resolveRules prune`, cycles: false, note: "resolveRules over a typed tree, prune: true", make: () => ({ check: () => assert(schemaCount(lib.current.syncCrawl, { ...typedParams, prune: true }) === schemas(), "schema counts differ"), fn: () => schemaCount(lib.current.syncCrawl, { ...typedParams, prune: true }) }) },
+  { case: "typed rule tree", fixture: "openapi", library: `${REUSE} resolveRules prune`, cycles: false, note: "resolveRules over a typed tree, reuseContext: true, prune: true", make: () => ({ check: () => assert(schemaCount(lib.current.syncCrawl, { ...typedParams, reuseContext: true, prune: true }) === schemas(), "schema counts differ"), fn: () => schemaCount(lib.current.syncCrawl, { ...typedParams, reuseContext: true, prune: true }) }) },
+)
+
 // child mode: measure one cell and print its result row
 const cellFlag = process.argv.indexOf("--cell")
 if (cellFlag >= 0) {
@@ -404,6 +508,18 @@ ${tables("lazy paths: no path read", "the hook reads no path")}
 ${tables("lazy paths: path read at $ref nodes", "the hook reads the path of $ref nodes only (3% of the nodes)")}
 
 ${tables("lazy paths: path read at every node", "the hook reads the path of every node")}
+
+### Crawl options (json-crawl only)
+
+The options of \`crawl\` and \`syncCrawl\` added in ${CURRENT}, against the way ${RELEASE} does the same work where it can. Every cell is checked to visit the same nodes.
+
+${tables("reuseContext: traversal", "reused context: traversal, the visitor reads value and key")}
+
+${tables("reuseContext: state per container", "reused context: the hook returns a new state for every container")}
+
+${tables("follow $refs", "every local $ref followed once per target, the hook counts the nodes")}
+
+${tables("typed rule tree", "an OpenAPI rule tree, the hook counts the schema nodes")}
 `
 writeFileSync(new URL("./README.md", import.meta.url), report)
 console.log("wrote README.md")
