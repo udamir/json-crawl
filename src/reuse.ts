@@ -27,7 +27,9 @@ interface ReuseFrame<T extends {}, R extends {}> {
   parent: ReuseFrame<T, R> | undefined    // frame of the parent container; undefined for the root and follow frames
   key: string | number                    // key of the container in its parent
   depth: number                           // path length of the container
-  path: JsonPath | undefined              // path of the container: given for the root ([]) and follow frames, or built by a hook
+  // path of the container: given for the root ([]), built by a hook, or for a follow frame the follow's own path, of which
+  // only the first `depth` keys are read (its last key is the target's)
+  path: JsonPath | undefined
   data: Record<string | number, any>
   keys: readonly (string | number)[] | undefined
   length: number
@@ -97,10 +99,11 @@ class ReuseContext<T extends {}, R extends {}> {
   static crawl<T extends {}, R extends {}>(data: unknown, hooks: SyncCrawlHook<T, R>[], params: EngineParams<T, R>): void {
     const ctx = new ReuseContext<T, R>(data, params.state, params.rules)
     const context = ctx as unknown as CrawlContext<T, R>
-    const crawl: ReuseCrawl<T, R> = { pool: [], top: -1, memo: undefined }
+    const crawl: ReuseCrawl<T, R> = { pool: [], top: -1, memo: undefined, ones: [] }
     const pool = crawl.pool
     const open = params.circular ? new Set<object>() : undefined
     const resolve = params.resolve
+    const prune = params.prune === true
     const single = hooks.length === 1 ? hooks[0] : undefined
     let current: ReuseFrame<T, R> | undefined // the frame whose child the context is at; undefined at the root
 
@@ -176,7 +179,11 @@ class ReuseContext<T extends {}, R extends {}> {
           }
           const child = fdata[key]
           let rules: CrawlRules<R> | undefined
-          if (frame.rules !== undefined) { rules = reuseChildRules(frame, key, child) }
+          if (frame.rules !== undefined) {
+            rules = reuseChildRules(frame, key, child)
+            // `prune`: no context and no hook for a child without rules below a node with rules
+            if (rules === undefined && prune) { continue }
+          }
           // the context moves to the child
           ctx.value = child
           ctx.key = key
@@ -286,6 +293,7 @@ interface ReuseCrawl<T extends {}, R extends {}> {
   readonly pool: ReuseFrame<T, R>[]
   top: number
   memo: WeakMap<object, unknown> | undefined
+  readonly ones: (string | number)[][]    // a one-key list per stack slot, the keys of follow frames
 }
 
 // Pushes a follow frame (out of the loop: only for nodes whose hook returned `follow`), unless the memo skips it.
@@ -300,7 +308,12 @@ const pushFollow = <T extends {}, R extends {}>(crawl: ReuseCrawl<T, R>, follow:
       return
     }
   }
-  const frame = openFrame(crawl.pool, ++crawl.top, undefined, "", path.length - 1, path.slice(0, -1), parent as Record<string | number, unknown>, [key],
+  // the follow's path is the frame's path as it is (only its first `depth` keys are read), and its only key goes into a
+  // list kept for the stack slot: a follow allocates no array (two per follow cost 7.6 MB per pass of a linter's corpus)
+  const top = ++crawl.top
+  const one = crawl.ones[top] ??= [key]
+  one[0] = key
+  const frame = openFrame(crawl.pool, top, undefined, "", path.length - 1, path as JsonPath, parent as Record<string | number, unknown>, one,
     "state" in follow ? follow.state! : state, undefined, exitHooks)
   if (follow.rules !== undefined) {
     // the only child gets the follow's rules as they are (RULES_FIXED)

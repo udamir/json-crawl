@@ -23,8 +23,15 @@ export interface CrawlParams<T extends {}, R extends {} = {}> {
 
 /**
  * Parameters of `crawl` and `syncCrawl`: the common parameters and the options that only a crawl has (all optional).
+ * `X` is the type of the rules of a `resolveRules` crawl (default: path-key rule sets), for example a typed rule tree:
+ * `rules`, `ctx.rules`, a hook's `rules`, `follow.rules` and the resolver's arguments then have that type.
  */
-export interface TraverseParams<T extends {}, R extends {} = {}> extends CrawlParams<T, R> {
+export interface TraverseParams<T extends {}, R extends {} = {}, X extends {} = CrawlRules<R>> extends Omit<CrawlParams<T, R>, "rules"> {
+  /**
+   * Rules of the root: path-key rule sets (an array of them is merged), or with `resolveRules` any object of the
+   * resolver's rules type, passed as given (an array is not merged).
+   */
+  rules?: X | X[]
   /**
    * Custom rule resolution (default: path keys). Called for every child of a node that has rules, with the node's rules,
    * the child's key and its value; the result is the child's `rules`. It replaces the path-key resolution (`/key`,
@@ -32,7 +39,14 @@ export interface TraverseParams<T extends {}, R extends {} = {}> extends CrawlPa
    * resolves or merges them, it hands them to the resolver and to the hooks. `rules` is passed as given (an array is
    * not merged).
    */
-  resolveRules?: RulesResolver<R>
+  resolveRules?: RulesResolver<X>
+  /**
+   * `true`: below a node that has rules, a child whose rules resolve to `undefined` (no path key matches it, or
+   * `resolveRules` returns `undefined`) is skipped with its subtree: no context, no hook call (default `false`). Children
+   * of a node without rules are visited as usual. A rule-driven crawl over a document whose rules cover a small part of
+   * it then pays nothing for the rest.
+   */
+  prune?: boolean
   /**
    * `true`: one context object is reused for every node, and `syncCrawl` runs a loop that allocates no context, frame or
    * path node per node (default `false`). A hook must not keep the context or read it after it returns: an exit hook or
@@ -46,13 +60,16 @@ export interface TraverseParams<T extends {}, R extends {} = {}> extends CrawlPa
    * With `circular: true`: called for a node whose children the cycle guard skipped (its value is one of its own
    * ancestors), after the node's hooks ran and before its exit hooks.
    */
-  onCycle?: (ctx: CrawlContext<T, R>) => void
+  onCycle?: (ctx: CrawlContext<T, R, X>) => void
   /** Called instead of visiting a `follow` target whose (target, `memo`) pair was already followed in this crawl. */
-  onFollowSkip?: (follow: CrawlFollow<T, R>) => void
+  onFollowSkip?: (follow: CrawlFollow<T, R, X>) => void
 }
 
-/** Child rule resolution of `resolveRules`: `rules` are the rules of the parent node. */
-export type RulesResolver<R extends {} = {}> = (rules: CrawlRules<R>, key: string | number, value: unknown) => CrawlRules<R> | undefined
+/**
+ * Child rule resolution of `resolveRules`: `rules` are the rules of the parent node, the result is the child's rules.
+ * `X` is the type of the rules (default: path-key rule sets), for example a typed rule tree.
+ */
+export type RulesResolver<X extends {} = CrawlRules> = (rules: X, key: string | number, value: unknown) => X | undefined
 
 /**
  * A node to visit where it is written instead of where it was reached, returned by a hook as `follow` (for example the
@@ -62,14 +79,15 @@ export type RulesResolver<R extends {} = {}> = (rules: CrawlRules<R>, key: strin
  * `rules` are those of the target (default: the state the current node's children get, and no rules). With `memo`,
  * a (target, memo) pair is followed at most once per crawl (memo values are compared with `===`, e.g. a kind or a
  * scope): a repeat calls `onFollowSkip` instead. Without `memo`, cyclic references end through the hook's own
- * bookkeeping or through `circular: true`.
+ * bookkeeping or through `circular: true`. The crawler reads `path` while the target and its subtree are visited and
+ * copies it into the paths it hands out: don't change the array until then.
  */
-export interface CrawlFollow<T extends {} = {}, R extends {} = {}> {
+export interface CrawlFollow<T extends {} = {}, R extends {} = {}, X extends {} = CrawlRules<R>> {
   parent: object
   key: string | number
-  path: JsonPath
+  path: readonly (string | number)[]
   state?: T
-  rules?: CrawlRules<R>
+  rules?: X
   memo?: unknown
 }
 
@@ -81,12 +99,12 @@ export interface CloneParams<T extends {}, R extends {} = {}> extends CrawlParam
   circular?: boolean
 }
 
-export interface CrawlContext<T extends {}, R extends {} = {}> {
+export interface CrawlContext<T extends {}, R extends {} = {}, X extends {} = CrawlRules<R>> {
   readonly value: unknown                     // current node value
   readonly path: JsonPath                     // path to current node ([] for the root)
   readonly key: string | number | undefined   // current node key (undefined for the root)
   state: T                                    // crawl state
-  rules?: CrawlRules<R>                       // current node rules
+  rules?: X                                   // current node rules
   readonly parent?: unknown                   // object or array the node was read from (undefined for the root)
   /** Path length (0 for the root), without building the path. With `lazyPath` and `reuseContext` only. */
   readonly depth?: number
@@ -94,10 +112,10 @@ export interface CrawlContext<T extends {}, R extends {} = {}> {
 
 export type ExitHook = () => void
 
-export interface CrawlHookResponse<T extends {}, R extends {}> {
+export interface CrawlHookResponse<T extends {}, R extends {}, X extends {} = CrawlRules<R>> {
   value?: unknown,                        // updated value of current node for crawl
   state?: T                               // state for next crawl step
-  rules?: CrawlRules<R>                   // rules for next crawl step
+  rules?: X                               // rules for next crawl step
   exitHook?: ExitHook                     // on exit hook for current node
   terminate?: boolean                     // crawl should be terminated
   done?: boolean                          // crawl of current node should be terminated
@@ -107,7 +125,7 @@ export interface CrawlHookResponse<T extends {}, R extends {}> {
    */
   keys?: readonly (string | number)[]
   /** `crawl`, `syncCrawl`: visit this node next, at its written path (see `CrawlFollow`). */
-  follow?: CrawlFollow<T, R>
+  follow?: CrawlFollow<T, R, X>
 }
 
 export type CloneState<T extends {} = {}> = {
@@ -116,10 +134,11 @@ export type CloneState<T extends {} = {}> = {
 } & T
 
 export type CloneHook<T extends {} = {}, R extends {} = {}> = CrawlHook<CloneState<T>, R>
-export type CrawlHook<T extends {} = {}, R extends {} = {}> = (ctx: CrawlContext<T, R>) => Promise<CrawlHookResponse<T, R> | void> | CrawlHookResponse<T, R> | void
+export type CrawlHook<T extends {} = {}, R extends {} = {}, X extends {} = CrawlRules<R>> =
+  (ctx: CrawlContext<T, R, X>) => Promise<CrawlHookResponse<T, R, X> | void> | CrawlHookResponse<T, R, X> | void
 
 export type SyncCloneHook<T extends {} = {}, R extends {} = {}> = SyncCrawlHook<CloneState<T>, R>
-export type SyncCrawlHook<T extends {} = {}, R extends {} = {}> = (ctx: CrawlContext<T, R>) => CrawlHookResponse<T, R> | void
+export type SyncCrawlHook<T extends {} = {}, R extends {} = {}, X extends {} = CrawlRules<R>> = (ctx: CrawlContext<T, R, X>) => CrawlHookResponse<T, R, X> | void
 
 export type CrawlRulesContext = {
   key: string | number

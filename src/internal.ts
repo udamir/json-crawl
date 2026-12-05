@@ -370,6 +370,7 @@ export interface EngineParams<T extends {}, R extends {}> {
   resolve?: RulesResolver<R> | undefined
   onCycle?: ((ctx: CrawlContext<T, R>) => void) | undefined
   onFollowSkip?: ((follow: CrawlFollow<T, R>) => void) | undefined
+  prune?: boolean | undefined
 }
 
 // Markers in `Frame.compiled` that change how childRules resolves the rules of a child, so that the frame keeps its
@@ -436,15 +437,18 @@ interface Cursor<T extends {}, R extends {}> {
   node: PathNode | undefined
   path: JsonPath | undefined
   lazy: boolean
-  eagerDepth: number // depth up to which children get an eager path: EAGER_PATH_DEPTH, or -1 with lazy paths
+  eagerDepth: number // depth up to which nextChild builds an eager path: EAGER_PATH_DEPTH, or -1 with lazy paths or `prune`
+  prune: boolean     // `prune`: a child whose rules resolve to undefined below a node with rules is skipped
   resolve: RulesResolver<R> | undefined // `resolveRules`
   follows: Follows<T, R> | undefined // created on the first `follow`
 }
 
-// Per-crawl state of `follow`: the memo of (target, memo key) pairs and the skip callback.
+// Per-crawl state of `follow`: the memo of (target, memo key) pairs, the skip callback, and the one-key lists of follow
+// frames, one per stack slot (a follow frame's only key; the frames of one slot are never open at the same time).
 interface Follows<T extends {}, R extends {}> {
-  readonly memo: WeakMap<object, unknown>  // target -> its first memo key, or a Set of keys from the second one on
+  memo: WeakMap<object, unknown> | undefined // target -> its first memo key, or a Set of keys from the second one on
   readonly onSkip: ((follow: CrawlFollow<T, R>) => void) | undefined
+  readonly ones: (string | number)[][]
 }
 
 export const MEMO_KEYS: unique symbol = Symbol("memo keys")
@@ -452,7 +456,7 @@ export interface MemoKeys { readonly [MEMO_KEYS]: true, readonly keys: Set<unkno
 
 // A follow's target is `parent[key]` at `[...path.slice(0, -1), key]`; the last path segment may be the key as a string
 // (a JSON pointer segment for an array index).
-export const checkFollow = (parent: unknown, key: string | number, path: JsonPath): void => {
+export const checkFollow = (parent: unknown, key: string | number, path: readonly (string | number)[]): void => {
   if (!isObject(parent) || !isArray(path) || path.length === 0 || String(path[path.length - 1]) !== String(key)) {
     throw new TypeError("follow needs a parent object and a path that ends with its key")
   }
@@ -494,19 +498,24 @@ const pushFollow = <T extends {}, R extends {}>(
   if (post !== undefined) { throw new TypeError("follow is supported by crawl and syncCrawl only") }
   const { parent, key, path } = follow
   checkFollow(parent, key, path)
+  const follows = cursor.follows ??= { memo: undefined, onSkip: params.onFollowSkip, ones: [] }
   if (follow.memo !== undefined) {
-    const follows = cursor.follows ??= { memo: new WeakMap(), onSkip: params.onFollowSkip }
     const target = (parent as Record<string | number, unknown>)[key]
-    if (isObject(target) && followedBefore(follows.memo, target, follow.memo)) {
+    if (isObject(target) && followedBefore(follows.memo ??= new WeakMap(), target, follow.memo)) {
       follows.onSkip?.(follow)
       if (exitHooks !== undefined) { runExitHooks(exitHooks) }
       return
     }
   }
+  // the follow's only key goes into a list kept for the stack slot. The node's path is a copy without the last key:
+  // childPath copies the whole parent path, and making it copy only `depth` keys (so that the follow's own path could be
+  // used as it is, as the reuseContext loop does) made lazy crawls that read every path on deep documents 10% slower
   const node: PathNode = { parent: undefined, key: "", depth: path.length - 1, path: path.slice(0, -1) }
+  const one = follows.ones[frames.length] ??= [key]
+  one[0] = key
   const rules = follow.rules
   frames.push({
-    data: parent as Record<string | number, unknown>, node, keys: [key], length: 1, index: 0,
+    data: parent as Record<string | number, unknown>, node, keys: one, length: 1, index: 0,
     state: "state" in follow ? follow.state! : state,
     rules: rules === undefined ? undefined : NO_RULES as CrawlRules<R>,
     globalRule: undefined, localRule: rules, compiled: rules === undefined ? undefined : FOLLOW_RULES, exitHooks,
@@ -642,7 +651,8 @@ const lazyChild = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Curso
   cursor.context = new LazyContext(value, frame.node, key, frame.state, rules, frame.data) as unknown as CrawlContext<T, R>
 }
 
-// Builds the context the children of `frame` are crawled with and advances the frame; `false` when the frame is exhausted.
+// Builds the context the children of `frame` are crawled with and advances the frame; `false` when the frame is exhausted
+// (or, with `prune`, when every child left was pruned).
 const nextChild = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Cursor<T, R>): boolean => {
   const { data } = frame
   let key: string | number
@@ -657,8 +667,8 @@ const nextChild = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Curso
   }
   const value = data[key]
   const parent = frame.node
-  // eagerDepth is EAGER_PATH_DEPTH, or -1 with lazy paths, which sends every child to deepChild: nextChild keeps its
-  // size (one more branch here took a helper out of the crawl loop's inlining budget: exit-hook crawls +15%)
+  // eagerDepth is EAGER_PATH_DEPTH, or -1 with lazy paths or `prune`, which sends every child to deepChild: nextChild
+  // keeps its size (one more branch here took a helper out of the crawl loop's inlining budget: exit-hook crawls +15%)
   if (parent.depth < cursor.eagerDepth) {
     const path = childPath(parent.path!, key)
     cursor.node = undefined
@@ -666,26 +676,76 @@ const nextChild = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Curso
     // without rules there is nothing to resolve; the call (and the function context it allocates) is skipped
     const rules = frame.rules === undefined ? undefined : childRules(frame, key, path, undefined, value)
     cursor.context = { value, path, key, state: frame.state, rules, parent: data }
-  } else {
-    deepChild(frame, cursor, key, value)
+    return true
   }
-  return true
+  return deepChild(frame, cursor, key, value)
 }
 
 // The child of a node deeper than EAGER_PATH_DEPTH: a parent-linked path node and a lazy context. A separate function,
 // so that its bytecode stays out of nextChild, which is inlined into the crawl loop: the loop is close to TurboFan's
 // inlining budget, and one more field in the contexts was enough to push nextChild out of it (-16% → -1% on a crawl
-// whose hook returns a state per container).
-const deepChild = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Cursor<T, R>, key: string | number, value: unknown): void => {
+// whose hook returns a state per container). Also the child of every node with lazy paths or `prune`. Returns false when
+// the frame is exhausted (only with `prune`).
+const deepChild = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Cursor<T, R>, key: string | number, value: unknown): boolean => {
+  if (cursor.prune) { return prunedChild(frame, cursor, key, value) || nextUnpruned(frame, cursor) }
   if (cursor.lazy) {
     lazyChild(frame, cursor, key, value)
-    return
+    return true
   }
   const node = childPathNode(frame.node, key)
   cursor.node = node
   cursor.path = undefined
   const rules = frame.rules === undefined ? undefined : childRules(frame, key, undefined, node, value)
   cursor.context = createContext(value, node, key, frame.state, rules, frame.data)
+  return true
+}
+
+// `prune`: the context of a child in the crawl's path mode (eager up to EAGER_PATH_DEPTH, or lazy), or false, with no
+// context built, when the child's rules resolve to undefined below a node with rules. A crawl with prune sends every
+// child here (eagerDepth -1), so that nextChild, which is inlined into the crawl loop, keeps the size it has without
+// prune: a prune check in nextChild made crawls that do not prune 13-20% slower in the proof of concept.
+const prunedChild = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Cursor<T, R>, key: string | number, value: unknown): boolean => {
+  const parent = frame.node
+  if (!cursor.lazy && parent.depth < EAGER_PATH_DEPTH) {
+    const path = childPath(parent.path!, key)
+    const rules = frame.rules === undefined ? undefined : childRules(frame, key, path, undefined, value)
+    if (rules === undefined && frame.rules !== undefined) { return false }
+    cursor.node = undefined
+    cursor.path = path
+    cursor.context = { value, path, key, state: frame.state, rules, parent: frame.data }
+    return true
+  }
+  cursor.path = undefined
+  if (cursor.lazy) {
+    const rules = frame.rules === undefined ? undefined : lazyChildRules(frame, key, value)
+    if (rules === undefined && frame.rules !== undefined) { return false }
+    cursor.node = undefined
+    cursor.context = new LazyContext(value, parent, key, frame.state, rules, frame.data) as unknown as CrawlContext<T, R>
+    return true
+  }
+  const node = childPathNode(parent, key)
+  const rules = frame.rules === undefined ? undefined : childRules(frame, key, undefined, node, value)
+  if (rules === undefined && frame.rules !== undefined) { return false }
+  cursor.node = node
+  cursor.context = createContext(value, node, key, frame.state, rules, frame.data)
+  return true
+}
+
+// `prune`: moves to the next child of `frame` that is not pruned; false when the frame is exhausted.
+const nextUnpruned = <T extends {}, R extends {}>(frame: Frame<T, R>, cursor: Cursor<T, R>): boolean => {
+  const { data } = frame
+  while (frame.index < frame.length) {
+    let key: string | number
+    if (frame.keys) {
+      key = frame.keys[frame.index++]
+    } else {
+      key = frame.index++
+      // arrays: holes are skipped, like Object.keys does for objects
+      if (!(key in data)) { continue }
+    }
+    if (prunedChild(frame, cursor, key, data[key])) { return true }
+  }
+  return false
 }
 
 // Applies the value/state/rules fields of a hook response to the context; fields that are present override, even with
@@ -839,7 +899,8 @@ export const runCrawl = <T extends {}, R extends {} = {}>(
     // the cursor literal stays in the crawl function (as in runSyncCrawl)
     cursor: {
       context: rootContext(data, root, params), node: root, path: undefined, lazy: params.lazy,
-      eagerDepth: params.lazy ? -1 : EAGER_PATH_DEPTH, resolve: params.resolve, follows: undefined,
+      eagerDepth: params.lazy || params.prune === true ? -1 : EAGER_PATH_DEPTH, prune: params.prune === true, resolve: params.resolve,
+      follows: undefined,
     },
     open: params.circular ? new Set<object>() : undefined,
     sink: { exitHook: undefined },
@@ -1033,7 +1094,8 @@ export const runSyncCrawl = <T extends {}, R extends {} = {}>(
   // slower (it is mutated at every node, and TurboFan keeps it out of memory only when it sees its allocation)
   const cursor: Cursor<T, R> = {
     context: rootContext(data, root, params), node: root, path: undefined, lazy: params.lazy,
-    eagerDepth: params.lazy ? -1 : EAGER_PATH_DEPTH, resolve: params.resolve, follows: undefined,
+    eagerDepth: params.lazy || params.prune === true ? -1 : EAGER_PATH_DEPTH, prune: params.prune === true, resolve: params.resolve,
+    follows: undefined,
   }
   const open = params.circular ? new Set<object>() : undefined
   const sink: PostSink = { exitHook: undefined }
