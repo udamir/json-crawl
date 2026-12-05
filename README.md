@@ -49,7 +49,7 @@ Nodes are visited depth-first, parents before children, object keys in insertion
 | `mergeRules([rulesA, rulesB])` | combines rule sets |
 | `REMOVE` | value that removes a node in `transform` |
 
-`hooks` is a function or an array of functions. `params` is `{ state?, rules?, circular?, lazyPath? }`; see [Cycles](#cycles) for `circular` and [Lazy paths](#lazy-paths) for `lazyPath`. `syncCrawl` and `crawl` also take `resolveRules` ([Custom rule resolution](#custom-rule-resolution)), `reuseContext` ([Reused contexts](#reused-contexts)), `onCycle` ([Cycles](#cycles)) and `onFollowSkip` ([Following references](#following-references)).
+`hooks` is a function or an array of functions. `params` is `{ state?, rules?, circular?, lazyPath? }`; see [Cycles](#cycles) for `circular` and [Lazy paths](#lazy-paths) for `lazyPath`. `syncCrawl` and `crawl` also take `resolveRules` ([Custom rule resolution](#custom-rule-resolution)), `prune` ([Skipping nodes without rules](#skipping-nodes-without-rules)), `reuseContext` ([Reused contexts](#reused-contexts)), `onCycle` ([Cycles](#cycles)) and `onFollowSkip` ([Following references](#following-references)).
 
 ## Hooks
 
@@ -174,6 +174,7 @@ syncCrawl(spec.paths, ({ value, path, state }) => {
 - **`memo`**: the pair (target, memo) is followed at most once per crawl, so cyclic references end. Memo values are compared with `===`: use one value per kind of visit (`"schema"`, `` `${kind}|${scope}` ``), and the same target is followed once for each. A repeated pair calls `onFollowSkip(follow)` (a crawl parameter) instead. Without `memo`, cyclic references end through your own bookkeeping in the hook, or through `circular: true`, which visits a target that is one of its own ancestors but not its children.
 - The current node's exit hooks run after the target and its subtree. With `done: true` the current node's own children are skipped, so the target replaces them; without it, they are visited after the target.
 - `parent` must be an object and `path` must end with `key` (as a string, like a JSON pointer segment, or as the key itself); otherwise the crawl throws a `TypeError`. The root has no parent, so it cannot be followed.
+- `path` may be a read-only array (`readonly string[]`, a frozen array, a path you keep for every reference to the same target). The crawler does not copy it: it reads it while the target and its subtree are visited and copies its keys into the paths it hands out, so don't change the array until then.
 - `follow` is for `syncCrawl` and `crawl`: `syncClone`, `clone` and `transform` write every node at its key and throw a `TypeError` for it.
 
 ## Clone
@@ -308,7 +309,7 @@ const merged = mergeRules([openApiRules, { "/paths": { "/*": { "/*": { "/depreca
 With `resolveRules`, `syncCrawl` and `crawl` leave rule resolution to you: the function is called for every child of a node that has rules, with the node's rules, the child's key and its value, and returns the child's rules (or `undefined`). The crawler does not interpret path keys then: rules can be any object, such as a typed tree, a state machine or a schema, and nothing is merged. A typed tree where an exact child wins over a default and the default skips `x-` keys:
 
 ```ts
-import { syncCrawl, type CrawlRules, type RulesResolver } from "json-crawl"
+import { syncCrawl, type RulesResolver } from "json-crawl"
 
 type Kind = { kind?: string, children?: Map<string, Kind>, any?: Kind }
 
@@ -317,19 +318,38 @@ schema.children!.set("properties", { any: schema }).set("items", schema)
 const tree: Kind = { children: new Map([["components", { children: new Map([["schemas", { any: schema }]]) }]]) }
 
 const resolveRules: RulesResolver<Kind> = (rules, key) => {
-  if (typeof key === "string" && rules.children?.has(key)) { return rules.children.get(key) as CrawlRules<Kind> }
+  if (typeof key === "string" && rules.children?.has(key)) { return rules.children.get(key) }
   if (typeof key === "string" && key.startsWith("x-")) { return undefined }
-  return rules.any as CrawlRules<Kind> | undefined
+  return rules.any
 }
 
 syncCrawl(openApiDoc, ({ path, rules }) => {
-  if (rules?.kind === "schema") { console.log(path.join("/")) }
-}, { rules: tree as CrawlRules<Kind>, resolveRules })
+  if (rules?.kind === "schema") { console.log(path.join("/")) }   // rules: Kind | undefined
+}, { rules: tree, resolveRules, prune: true })
 ```
 
+- The rules have the resolver's type: `RulesResolver<Kind>` makes `rules`, `ctx.rules`, the `rules` a hook returns and `follow.rules` a `Kind`, without casts. Name the type in hook or parameter types with the third type parameter: `CrawlContext<State, {}, Kind>`, `TraverseParams<State, {}, Kind>`, `CrawlFollow<State, {}, Kind>`.
 - The resolver is not called below a node whose rules are `undefined`; a hook can return `{ rules }` to start or change rules for a node's children, as with path keys.
 - `rules` is passed as given: an array of rule sets is not merged.
-- A hook that has nothing to do for nodes without rules can return `{ done: true }` for them, so their subtrees are skipped.
+- With `prune: true`, children the resolver gives no rules are not visited at all (see below); without it they are visited with `rules: undefined`.
+
+## Skipping nodes without rules
+
+With `prune: true`, `syncCrawl` and `crawl` skip every child that gets no rules below a node that has rules: no path key matches it, a function rule returns `undefined` for it, or `resolveRules` returns `undefined`. The child and its whole subtree are not visited, so they cost no context and no hook call. A crawl whose rules describe a small part of a document (the schemas of an API description, the operations of its paths) then pays only for that part:
+
+```ts
+const refs: string[] = []
+syncCrawl(openApiDoc, ({ value, path }) => {
+  if (typeof value === "object" && value !== null && "$ref" in value) { refs.push(path.join("/")) }
+}, { rules: { "/paths": { "/**": {} } }, prune: true })
+// only paths and everything below it are visited: "/**" gives every node under paths a rule set
+```
+
+- Only children of a node that has rules are skipped. The root is always visited, and below a node whose rules are `undefined` (for example because a hook returned `{ rules: undefined }`) every child is visited as without the option.
+- A `/**` rule gives every node below it a rule set, so nothing below it is skipped.
+- A `follow` with `rules` gives the target its rules, so the target is visited; a `follow` without `rules` visits the target and its subtree as without the option.
+- Without `prune`, the same nodes are visited with `rules: undefined`, and a hook can skip their subtrees by returning `{ done: true }`; `prune` saves the hook call and the context as well.
+- On the 5.5 MB OpenAPI document of the benchmark, a typed OpenAPI rule tree (paths, operations, parameters, responses and schemas, resolved with `resolveRules`) makes 30% fewer hook calls with `prune` and takes 5% less time (6% less with `reuseContext`). A crawl without `prune` costs the same as before the option existed.
 
 ## Lazy paths
 
